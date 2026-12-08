@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Literal
 
+from packaging.utils import canonicalize_name
+
 import vllm.envs as envs
 from vllm.logger import init_logger
 
@@ -27,6 +29,12 @@ logger = init_logger(__name__)
 # A warm dry run takes under a second; a cold Hugging Face cache adds the
 # download of the tokenizer files. Past this, fall back rather than hold the start.
 DRY_RUN_TIMEOUT_S = 120
+
+# General plugins that leave the frontend alone, as (canonical distribution name,
+# entry point). `amd-quark` (in the ROCm requirements) only turns an
+# `online_quant_config` in `--additional-config` into the quantization method and
+# HF config overrides before the model config is built.
+_FRONTEND_NEUTRAL_GENERAL_PLUGINS = frozenset({("amd-quark", "quark_online_quant")})
 
 
 class FrontendUnsupported(ValueError):
@@ -104,9 +112,15 @@ def requires_rust(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     return None
 
 
-def _plugins(group: str, *, allowlist_only: bool = False) -> list[str]:
+def _plugins(
+    group: str,
+    *,
+    allowlist_only: bool = False,
+    exempt: frozenset[tuple[str, str]] = frozenset(),
+) -> list[str]:
     """The third-party plugins of `group` that would load, as the plugin
-    loaders filter them by `VLLM_PLUGINS`, without loading them."""
+    loaders filter them by `VLLM_PLUGINS`, without loading them, except those
+    in `exempt`."""
     allowed = envs.VLLM_PLUGINS
     if allowed is None and allowlist_only:
         return []
@@ -114,7 +128,13 @@ def _plugins(group: str, *, allowlist_only: bool = False) -> list[str]:
         plugin.name
         for plugin in entry_points(group=group)
         if (allowed is None or plugin.name in allowed)
-        and not (plugin.dist is not None and plugin.dist.name == "vllm")
+        and not (
+            plugin.dist is not None
+            and (
+                plugin.dist.name == "vllm"
+                or (canonicalize_name(plugin.dist.name), plugin.name) in exempt
+            )
+        )
     ]
 
 
@@ -152,7 +172,9 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
 
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
-    if plugins := _plugins(DEFAULT_PLUGINS_GROUP):
+    if plugins := _plugins(
+        DEFAULT_PLUGINS_GROUP, exempt=_FRONTEND_NEUTRAL_GENERAL_PLUGINS
+    ):
         return f"general-plugin: {', '.join(plugins)}"
     if facts.supports_multimodal_inputs:
         return "multimodal"
